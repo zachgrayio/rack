@@ -97,7 +97,8 @@ fn main() {
             println!("cargo:rustc-link-lib=dl");
         }
         "windows" => {
-            // Windows uses static linking by default, no extra libs needed for C++
+            // Link Windows COM library (CoCreateGuid in VST3 SDK funknown.cpp)
+            println!("cargo:rustc-link-lib=ole32");
         }
         _ => {
             eprintln!("Warning: Unsupported target OS: {}", target_os);
@@ -163,22 +164,24 @@ fn ensure_vst3_sdk() -> Option<PathBuf> {
 
     eprintln!("VST3 SDK not found in source tree, attempting to clone...");
 
-    // Determine where to clone the SDK
-    // When building from crates.io, the source dir is read-only, so clone to OUT_DIR
+    // When building from crates.io or a Cargo git checkout, avoid mutating the source dir;
+    // clone into OUT_DIR instead (checking both POSIX and Windows path separators).
     let current_dir = env::current_dir().unwrap();
-    let in_cargo_registry = current_dir
-        .to_str()
-        .map(|s| s.contains("/.cargo/registry/"))
-        .unwrap_or(false);
+    let dir_str = current_dir.to_string_lossy().replace('\\', "/");
+    let in_cargo_cache =
+        dir_str.contains("/.cargo/registry/") || dir_str.contains("/.cargo/git/");
 
-    let clone_target = if in_cargo_registry {
-        // Building from crates.io - clone to OUT_DIR (writable)
+    let clone_target = if in_cargo_cache {
+        // Building from crates.io or Cargo git cache - clone to OUT_DIR (writable)
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
         let sdk_path = out_dir.join("vst3sdk");
-        eprintln!("Building from crates.io - will clone VST3 SDK to OUT_DIR: {}", sdk_path.display());
+        eprintln!(
+            "Building from Cargo cache - will clone VST3 SDK to OUT_DIR: {}",
+            sdk_path.display()
+        );
         sdk_path
     } else {
-        // Building from git checkout - clone to source tree
+        // Building from local git checkout - clone to source tree
         vst3_sdk_path.clone()
     };
 
@@ -193,7 +196,7 @@ fn ensure_vst3_sdk() -> Option<PathBuf> {
     }
 
     // Try to initialize git submodule first (for developers who cloned with submodules)
-    if !in_cargo_registry {
+    if !in_cargo_cache {
         let submodule_init = Command::new("git")
             .args(&["submodule", "update", "--init", "--recursive", "rack-sys/external/vst3sdk"])
             .current_dir(&current_dir)

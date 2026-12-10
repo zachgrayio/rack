@@ -144,6 +144,12 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(rack_sys PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
+# Windows MSVC settings (for VST3 SDK C++20 char8_t compatibility and NOMINMAX)
+if(MSVC)
+    target_compile_definitions(rack_sys PRIVATE NOMINMAX)
+    target_compile_options(rack_sys PRIVATE /EHsc /Zc:char8_t-)
+endif()
+
 # Compiler warnings
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(rack_sys PRIVATE

@@ -406,30 +406,42 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
 
     std::lock_guard<std::mutex> lock(g_vst3_lifecycle_mutex);
 
-    // Deactivate if active
-    if (plugin->initialized && plugin->component) {
-        plugin->component->setActive(false);
+    // Stop processing and deactivate if active
+    if (plugin->initialized) {
+        if (plugin->processor) {
+            plugin->processor->setProcessing(false);
+        }
+        if (plugin->component) {
+            plugin->component->setActive(false);
+        }
     }
 
-    // Disconnect connection points
+    // Disconnect and release connection points BEFORE unloading module
     if (plugin->component_cp && plugin->controller_cp) {
         plugin->component_cp->disconnect(plugin->controller_cp);
         plugin->controller_cp->disconnect(plugin->component_cp);
     }
+    plugin->component_cp = nullptr;
+    plugin->controller_cp = nullptr;
 
-    // Terminate controller
-    if (plugin->controller && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get())) {
+    // Terminate and release controller (even in single-component plugins, release IPtr before module unload)
+    bool separate_controller = plugin->controller
+        && reinterpret_cast<void*>(plugin->controller.get()) != reinterpret_cast<void*>(plugin->component.get());
+    if (separate_controller) {
         plugin->controller->terminate();
-        plugin->controller = nullptr;
     }
+    plugin->controller = nullptr;
 
-    // Terminate component
+    // Release processor IPtr before terminating component
+    plugin->processor = nullptr;
+
+    // Terminate and release component
     if (plugin->component) {
         plugin->component->terminate();
         plugin->component = nullptr;
     }
 
-    plugin->processor = nullptr;
+    // Only unload the DLL after EVERY COM interface pointer into it has been released
     plugin->module = nullptr;
 
     delete plugin;
@@ -488,8 +500,10 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
         return RACK_VST3_ERROR_GENERIC;
     }
 
-    // Prepare process_data once during initialization (not in hot path)
-    plugin->process_data.prepare(*plugin->component, max_block_size, kSample32);
+    // Prepare process_data once during initialization with bufferSamples=0 so
+    // HostProcessData owns the pointer arrays (channelBufferOwner=false) while
+    // caller-supplied planar audio buffers are bound zero-copy per process() call.
+    plugin->process_data.prepare(*plugin->component, 0, kSample32);
 
     // Build parameter cache
     if (plugin->controller) {
@@ -621,18 +635,24 @@ int rack_vst3_plugin_process(
     // Update dynamic fields only (prepare() was called during initialization)
     plugin->process_data.numSamples = frames;
 
-    // Set input buffers
+    // Bind caller-supplied planar buffers into bus 0 without overwriting the
+    // HostProcessData-owned channelBuffers32 pointer array.
     if (num_input_channels > 0) {
-        AudioBusBuffers& bus = plugin->process_data.inputs[0];
-        bus.numChannels = num_input_channels;
-        bus.channelBuffers32 = const_cast<float**>(inputs);
+        plugin->process_data.setChannelBuffers(
+            kInput,
+            0,
+            const_cast<float**>(inputs),
+            static_cast<int32>(num_input_channels));
+        plugin->process_data.inputs[0].silenceFlags = 0;
     }
 
-    // Set output buffers
     if (num_output_channels > 0) {
-        AudioBusBuffers& bus = plugin->process_data.outputs[0];
-        bus.numChannels = num_output_channels;
-        bus.channelBuffers32 = const_cast<float**>(outputs);
+        plugin->process_data.setChannelBuffers(
+            kOutput,
+            0,
+            const_cast<float**>(outputs),
+            static_cast<int32>(num_output_channels));
+        plugin->process_data.outputs[0].silenceFlags = 0;
     }
 
     // Set parameter and event interfaces

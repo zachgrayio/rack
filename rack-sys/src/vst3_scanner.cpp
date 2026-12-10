@@ -6,6 +6,7 @@
 
 #include <vector>
 #include <string>
+#include <unordered_set>
 #include <algorithm>
 #include <cstring>
 
@@ -183,29 +184,25 @@ int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins
     bool count_only = (plugins == nullptr);
     size_t count = 0;
 
-    // Determine which paths to scan
-    std::vector<std::string> paths_to_scan = scanner->search_paths;
-    if (paths_to_scan.empty()) {
-        // No custom paths - use system defaults
-        paths_to_scan = get_default_vst3_paths();
-    }
-
-    // Collect all module paths by scanning directories for .vst3 bundles
+    // Determine which paths to scan.
+    // Hosting::Module::getModulePaths() already enumerates all standard system VST3
+    // locations (including nested subdirectories on Windows), so only walk directories
+    // manually for caller-specified custom paths.
     std::vector<std::string> module_paths;
 
-    for (const auto& search_path : paths_to_scan) {
+    for (const auto& search_path : scanner->search_paths) {
         auto found_bundles = scan_directory_for_vst3(search_path);
         module_paths.insert(module_paths.end(), found_bundles.begin(), found_bundles.end());
     }
 
-    // Also include system-discovered modules (from getModulePaths)
-    // This ensures we find all plugins even if custom paths are specified
     auto system_modules = Hosting::Module::getModulePaths();
     module_paths.insert(module_paths.end(), system_modules.begin(), system_modules.end());
 
-    // Remove duplicates (in case same plugin is in both custom and system paths)
+    // Remove duplicate paths
     std::sort(module_paths.begin(), module_paths.end());
     module_paths.erase(std::unique(module_paths.begin(), module_paths.end()), module_paths.end());
+
+    std::unordered_set<std::string> seen_uids;
 
     // Scan all found modules
     for (const auto& module_path : module_paths) {
@@ -224,6 +221,11 @@ int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins
         for (const auto& class_info : class_infos) {
             // Only process audio effect classes
             if (class_info.category() != kVstAudioEffectClass) {
+                continue;
+            }
+
+            std::string uid_str = uid_to_string(class_info.ID());
+            if (!seen_uids.insert(uid_str).second) {
                 continue;
             }
 
@@ -259,8 +261,7 @@ int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins
             strncpy(info.path, module_path.c_str(), sizeof(info.path) - 1);
             info.path[sizeof(info.path) - 1] = '\0';
 
-            // Unique ID (UID as hex string)
-            std::string uid_str = uid_to_string(class_info.ID());
+            // Unique ID (UID as hex string, computed above for deduplication)
             strncpy(info.unique_id, uid_str.c_str(), sizeof(info.unique_id) - 1);
             info.unique_id[sizeof(info.unique_id) - 1] = '\0';
 
