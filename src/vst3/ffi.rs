@@ -496,6 +496,23 @@ extern "C" {
         events: *const RackVST3MidiEvent,
         event_count: u32,
     ) -> c_int;
+
+    // ============================================================================
+    // Native Editor Window API
+    // ============================================================================
+
+    pub fn rack_vst3_plugin_create_gui_handle(
+        plugin: *mut RackVST3Plugin,
+        title: *const c_char,
+    ) -> *mut RackVST3Gui;
+
+    pub fn rack_vst3_gui_open(gui: *mut RackVST3Gui) -> c_int;
+
+    pub fn rack_vst3_gui_close(gui: *mut RackVST3Gui);
+
+    pub fn rack_vst3_gui_is_open(gui: *mut RackVST3Gui) -> c_int;
+
+    pub fn rack_vst3_gui_free(gui: *mut RackVST3Gui);
 }
 
 // MIDI event struct (matches C layout exactly)

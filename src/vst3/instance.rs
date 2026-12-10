@@ -3,6 +3,7 @@ use smallvec::SmallVec;
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use super::ffi;
 use super::util::map_error;
@@ -36,6 +37,57 @@ unsafe impl Send for Vst3Plugin {}
 
 // Note: Vst3Plugin is NOT Sync due to PhantomData<*const ()>
 // This is intentional - VST3 instances require synchronization for shared access
+
+/// Thread-safe handle for opening/closing a VST3 plugin's native editor window.
+///
+/// Safe to hold on the UI thread while the owning `Vst3Plugin` processes audio on
+/// the real-time thread. Automatically closes cleanly if the plugin is dropped.
+#[derive(Clone)]
+pub struct Vst3GuiHandle {
+    inner: Arc<Vst3GuiInner>,
+}
+
+struct Vst3GuiInner {
+    ptr: NonNull<ffi::RackVST3Gui>,
+}
+
+// Safety: RackVST3Gui wraps a std::shared_ptr<EditorBridge> whose methods are
+// synchronized with internal mutexes and Win32 thread messaging.
+unsafe impl Send for Vst3GuiInner {}
+unsafe impl Sync for Vst3GuiInner {}
+
+impl Drop for Vst3GuiInner {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::rack_vst3_gui_free(self.ptr.as_ptr());
+        }
+    }
+}
+
+impl Vst3GuiHandle {
+    /// Open (or focus if already open) the plugin's native editor window.
+    pub fn open(&self) -> Result<()> {
+        unsafe {
+            let res = ffi::rack_vst3_gui_open(self.inner.ptr.as_ptr());
+            if res != ffi::RACK_VST3_OK {
+                return Err(map_error(res));
+            }
+            Ok(())
+        }
+    }
+
+    /// Close the native editor window if it is currently open.
+    pub fn close(&self) {
+        unsafe {
+            ffi::rack_vst3_gui_close(self.inner.ptr.as_ptr());
+        }
+    }
+
+    /// Returns `true` if the native editor window is currently open.
+    pub fn is_open(&self) -> bool {
+        unsafe { ffi::rack_vst3_gui_is_open(self.inner.ptr.as_ptr()) != 0 }
+    }
+}
 
 impl Vst3Plugin {
     /// Create a new VST3 plugin instance
@@ -80,6 +132,17 @@ impl Vst3Plugin {
     /// Get the number of output channels configured after initialization.
     pub fn output_channels(&self) -> usize {
         self.output_channels
+    }
+
+    /// Create a thread-safe handle to open/close this plugin's native editor window.
+    pub fn gui_handle(&self) -> Option<Vst3GuiHandle> {
+        let title = CString::new(self.info.name.as_str()).ok()?;
+        let ptr = unsafe {
+            ffi::rack_vst3_plugin_create_gui_handle(self.inner.as_ptr(), title.as_ptr())
+        };
+        NonNull::new(ptr).map(|nn| Vst3GuiHandle {
+            inner: Arc::new(Vst3GuiInner { ptr: nn }),
+        })
     }
 }
 

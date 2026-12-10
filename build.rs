@@ -149,9 +149,11 @@ fn main() {
             println!("cargo:rustc-link-lib=dl");
         }
         "windows" => {
-            // Link Windows COM + Shell libraries (CoCreateGuid, SHGetFolderPathA)
+            // Link Windows COM, Shell, and Win32 GUI libraries
             println!("cargo:rustc-link-lib=ole32");
             println!("cargo:rustc-link-lib=shell32");
+            println!("cargo:rustc-link-lib=user32");
+            println!("cargo:rustc-link-lib=gdi32");
         }
         _ => {
             eprintln!("Warning: Unsupported target OS: {}", target_os);

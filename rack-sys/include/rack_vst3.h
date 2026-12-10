@@ -283,6 +283,28 @@ int rack_vst3_plugin_send_midi(
     uint32_t event_count
 );
 
+// ============================================================================
+// Native Editor Window API (Windows HWND; safe cross-thread handle)
+// ============================================================================
+
+// Create a thread-safe handle to open/close this plugin's native VST3 editor window.
+// Safe to retain on the UI thread while `plugin` processes audio on the RT thread;
+// automatically closed if `plugin` is freed first.
+RackVST3Gui* rack_vst3_plugin_create_gui_handle(RackVST3Plugin* plugin, const char* title);
+
+// Open (or bring to front) the plugin's native editor window.
+// Returns RACK_VST3_OK on success, RACK_VST3_ERROR_NOT_SUPPORTED if unavailable.
+int rack_vst3_gui_open(RackVST3Gui* gui);
+
+// Close the plugin's native editor window if open.
+void rack_vst3_gui_close(RackVST3Gui* gui);
+
+// Returns 1 if the native editor window is currently open, 0 otherwise.
+int rack_vst3_gui_is_open(RackVST3Gui* gui);
+
+// Free a GUI handle (does not require the plugin to still be alive).
+void rack_vst3_gui_free(RackVST3Gui* gui);
+
 #ifdef __cplusplus
 }
 #endif
