@@ -189,6 +189,32 @@ impl Vst3Plugin {
         self.output_channels
     }
 
+    /// Updates the host musical transport context passed into `Vst::ProcessData::processContext`
+    /// on subsequent `process()` calls (tempo BPM, time signature, beat/bar phase, play state).
+    pub fn set_transport(
+        &mut self,
+        tempo_bpm: f64,
+        time_sig_num: i32,
+        time_sig_den: i32,
+        playing: bool,
+        project_time_samples: i64,
+        project_time_music: f64,
+        bar_position_music: f64,
+    ) {
+        unsafe {
+            let _ = ffi::rack_vst3_plugin_set_transport(
+                self.inner.as_ptr(),
+                tempo_bpm,
+                time_sig_num,
+                time_sig_den,
+                if playing { 1 } else { 0 },
+                project_time_samples,
+                project_time_music,
+                bar_position_music,
+            );
+        }
+    }
+
     /// Create a thread-safe handle to open/close this plugin's native editor window.
     pub fn gui_handle(&self) -> Option<Vst3GuiHandle> {
         let title = CString::new(self.info.name.as_str()).ok()?;

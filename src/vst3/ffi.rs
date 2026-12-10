@@ -253,6 +253,22 @@ extern "C" {
     /// - Should be called after `rack_vst3_plugin_initialize`
     pub fn rack_vst3_plugin_get_output_channels(plugin: *mut RackVST3Plugin) -> c_int;
 
+    /// Update host transport / musical tempo context passed to `ProcessData::processContext`.
+    ///
+    /// # Safety
+    ///
+    /// - `plugin` must be a valid initialized pointer returned by `rack_vst3_plugin_new`
+    pub fn rack_vst3_plugin_set_transport(
+        plugin: *mut RackVST3Plugin,
+        tempo_bpm: f64,
+        time_sig_num: i32,
+        time_sig_den: i32,
+        is_playing: c_int,
+        project_time_samples: i64,
+        project_time_music: f64,
+        bar_position_music: f64,
+    ) -> c_int;
+
     /// Process audio through the plugin (planar format)
     ///
     /// Uses planar (non-interleaved) audio format - one buffer per channel.

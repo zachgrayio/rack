@@ -140,12 +140,17 @@ static bool string_to_uid(const char* str, VST3::UID& uid) {
 // Memory stream implementation for state serialization
 class MemoryStream : public IBStream {
 public:
-    MemoryStream() : ref_count_(1), position_(0) {}
-    MemoryStream(const uint8_t* data, size_t size) : ref_count_(1), position_(0) {
+    MemoryStream() : position_(0) {
+        FUNKNOWN_CTOR
+    }
+    MemoryStream(const uint8_t* data, size_t size) : position_(0) {
+        FUNKNOWN_CTOR
         buffer_.assign(data, data + size);
     }
 
-    virtual ~MemoryStream() = default;
+    virtual ~MemoryStream() {
+        FUNKNOWN_DTOR
+    }
 
     // IUnknown
     DECLARE_FUNKNOWN_METHODS
@@ -242,7 +247,6 @@ public:
     void clear() { buffer_.clear(); position_ = 0; }
 
 private:
-    uint32 ref_count_;  // Non-atomic - IMPLEMENT_REFCOUNT macro handles thread-safety
     std::vector<uint8_t> buffer_;
     int32 position_;
 };
@@ -288,9 +292,13 @@ struct EditorBridge {
 class RackComponentHandler : public IComponentHandler {
 public:
     explicit RackComponentHandler(std::shared_ptr<EditorBridge> bridge)
-        : ref_count_(1), bridge_(std::move(bridge)) {}
+        : bridge_(std::move(bridge)) {
+        FUNKNOWN_CTOR
+    }
 
-    virtual ~RackComponentHandler() = default;
+    virtual ~RackComponentHandler() {
+        FUNKNOWN_DTOR
+    }
 
     DECLARE_FUNKNOWN_METHODS
 
@@ -332,7 +340,6 @@ public:
     tresult PLUGIN_API restartComponent(int32 /*flags*/) override { return kResultOk; }
 
 private:
-    uint32 ref_count_;
     std::shared_ptr<EditorBridge> bridge_;
 };
 
@@ -402,6 +409,7 @@ struct RackVST3Plugin {
 
     // Processing structures
     HostProcessData process_data;
+    ProcessContext process_context = {};
     ParameterChanges input_param_changes;
     ParameterChanges output_param_changes;
     EventList input_events;
@@ -665,6 +673,19 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
     // caller-supplied planar audio buffers are bound zero-copy per process() call.
     plugin->process_data.prepare(*plugin->component, 0, kSample32);
 
+    // Initialize default host transport context (120 BPM, 4/4) so tempo-synced plugins
+    // immediately have valid timing even before the first set_transport() call.
+    std::memset(&plugin->process_context, 0, sizeof(plugin->process_context));
+    plugin->process_context.sampleRate = sample_rate;
+    plugin->process_context.tempo = 120.0;
+    plugin->process_context.timeSigNumerator = 4;
+    plugin->process_context.timeSigDenominator = 4;
+    plugin->process_context.state =
+        ProcessContext::kTempoValid |
+        ProcessContext::kTimeSigValid |
+        ProcessContext::kProjectTimeMusicValid |
+        ProcessContext::kBarPositionValid;
+
     // Build parameter cache
     if (plugin->controller) {
         int32 param_count = plugin->controller->getParameterCount();
@@ -767,6 +788,39 @@ int rack_vst3_plugin_get_output_channels(RackVST3Plugin* plugin) {
     return plugin->num_output_channels;
 }
 
+int rack_vst3_plugin_set_transport(
+    RackVST3Plugin* plugin,
+    double tempo_bpm,
+    int32_t time_sig_num,
+    int32_t time_sig_den,
+    int is_playing,
+    int64_t project_time_samples,
+    double project_time_music,
+    double bar_position_music)
+{
+    if (!plugin || !plugin->initialized) {
+        return RACK_VST3_ERROR_NOT_INITIALIZED;
+    }
+    if (tempo_bpm <= 0.0 || time_sig_num <= 0 || time_sig_den <= 0) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+    auto& ctx = plugin->process_context;
+    ctx.sampleRate = plugin->sample_rate;
+    ctx.tempo = tempo_bpm;
+    ctx.timeSigNumerator = time_sig_num;
+    ctx.timeSigDenominator = time_sig_den;
+    ctx.projectTimeSamples = project_time_samples;
+    ctx.projectTimeMusic = project_time_music;
+    ctx.barPositionMusic = bar_position_music;
+    ctx.state =
+        ProcessContext::kTempoValid |
+        ProcessContext::kTimeSigValid |
+        ProcessContext::kProjectTimeMusicValid |
+        ProcessContext::kBarPositionValid |
+        (is_playing ? ProcessContext::kPlaying : 0);
+    return RACK_VST3_OK;
+}
+
 int rack_vst3_plugin_process(
     RackVST3Plugin* plugin,
     const float* const* inputs,
@@ -839,7 +893,8 @@ int rack_vst3_plugin_process(
         }
     }
 
-    // Set parameter and event interfaces
+    // Set parameter, event, and host transport context interfaces
+    plugin->process_data.processContext = &plugin->process_context;
     plugin->process_data.inputParameterChanges = &plugin->input_param_changes;
     plugin->process_data.outputParameterChanges = &plugin->output_param_changes;
     plugin->process_data.inputEvents = &plugin->input_events;
@@ -847,6 +902,14 @@ int rack_vst3_plugin_process(
 
     // Process
     tresult result = plugin->processor->process(plugin->process_data);
+
+    // Advance transport counters so plugins see monotonic time even if caller omits set_transport
+    plugin->process_context.projectTimeSamples += static_cast<int64>(frames);
+    if (plugin->sample_rate > 0.0 && plugin->process_context.tempo > 0.0) {
+        double delta_quarters = (static_cast<double>(frames) / plugin->sample_rate)
+            * (plugin->process_context.tempo / 60.0);
+        plugin->process_context.projectTimeMusic += delta_quarters;
+    }
 
     // Clear input/output events and parameter changes for next call
     plugin->input_events.clear();
@@ -1443,13 +1506,19 @@ static std::wstring utf8_to_wstring(const std::string& utf8) {
 
 class RackPlugFrame : public IPlugFrame {
 public:
-    explicit RackPlugFrame(HWND hwnd) : ref_count_(1), hwnd_(hwnd) {}
-    virtual ~RackPlugFrame() = default;
+    explicit RackPlugFrame(HWND hwnd) : hwnd_(hwnd) {
+        FUNKNOWN_CTOR
+    }
+    virtual ~RackPlugFrame() {
+        FUNKNOWN_DTOR
+    }
 
     DECLARE_FUNKNOWN_METHODS
 
+    void detach() { hwnd_ = nullptr; }
+
     tresult PLUGIN_API resizeView(IPlugView* view, ViewRect* newSize) override {
-        if (!hwnd_ || !newSize || !view) {
+        if (!hwnd_ || !IsWindow(hwnd_) || !newSize || !view) {
             return kInvalidArgument;
         }
         int width = newSize->getWidth();
@@ -1480,7 +1549,6 @@ public:
     bool is_resizing() const { return resizing_; }
 
 private:
-    uint32 ref_count_;
     HWND hwnd_;
     bool resizing_ = false;
 };
@@ -1502,11 +1570,30 @@ struct EditorWndContext {
     bool removed = false;
 };
 
+static void detach_editor_view(EditorWndContext* ctx) {
+    if (!ctx || ctx->removed) {
+        return;
+    }
+    ctx->removed = true;
+    if (ctx->frame) {
+        ctx->frame->detach();
+    }
+    if (ctx->view) {
+        // VST3 spec: call removed() BEFORE clearing the plug frame and releasing the view.
+        ctx->view->removed();
+        ctx->view->setFrame(nullptr);
+    }
+    ctx->view = nullptr;
+    ctx->frame = nullptr;
+    ctx->controller = nullptr;
+}
+
 static LRESULT CALLBACK rack_vst3_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     auto* ctx = reinterpret_cast<EditorWndContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
         case WM_SIZE:
-            if (ctx && ctx->view && ctx->frame && !ctx->frame->is_resizing() && wparam != SIZE_MINIMIZED) {
+            if (ctx && !ctx->removed && ctx->view && ctx->frame && !ctx->frame->is_resizing()
+                && wparam != SIZE_MINIMIZED) {
                 int w = LOWORD(lparam);
                 int h = HIWORD(lparam);
                 if (w > 0 && h > 0) {
@@ -1516,11 +1603,7 @@ static LRESULT CALLBACK rack_vst3_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, L
             }
             return 0;
         case WM_CLOSE:
-            if (ctx && ctx->view && !ctx->removed) {
-                ctx->removed = true;
-                ctx->view->setFrame(nullptr);
-                ctx->view->removed();
-            }
+            detach_editor_view(ctx);
             DestroyWindow(hwnd);
             return 0;
         case WM_NCDESTROY:
@@ -1534,14 +1617,7 @@ static LRESULT CALLBACK rack_vst3_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, L
                         ctx->bridge->editor_open.store(false, std::memory_order_release);
                     }
                 }
-                if (ctx->view && !ctx->removed) {
-                    ctx->removed = true;
-                    ctx->view->setFrame(nullptr);
-                    ctx->view->removed();
-                }
-                ctx->view = nullptr;
-                ctx->frame = nullptr;
-                ctx->controller = nullptr;
+                detach_editor_view(ctx);
                 delete ctx;
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);

@@ -120,6 +120,19 @@ int rack_vst3_plugin_get_input_channels(RackVST3Plugin* plugin);
 // Thread-safety: Should be called after initialize()
 int rack_vst3_plugin_get_output_channels(RackVST3Plugin* plugin);
 
+// Update host transport / musical tempo context passed to the plugin in ProcessData::processContext.
+// Lock-free and allocation-free: call from the audio thread before rack_vst3_plugin_process().
+int rack_vst3_plugin_set_transport(
+    RackVST3Plugin* plugin,
+    double tempo_bpm,
+    int32_t time_sig_num,
+    int32_t time_sig_den,
+    int is_playing,
+    int64_t project_time_samples,
+    double project_time_music,
+    double bar_position_music
+);
+
 // Process audio (planar format - one buffer per channel)
 // Uses planar (non-interleaved) audio format matching VST3 internal format.
 // This enables zero-copy processing in effect chains.
