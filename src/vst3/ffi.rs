@@ -512,6 +512,8 @@ extern "C" {
 
     pub fn rack_vst3_gui_is_open(gui: *mut RackVST3Gui) -> c_int;
 
+    pub fn rack_vst3_gui_pump_events();
+
     pub fn rack_vst3_gui_free(gui: *mut RackVST3Gui);
 }
 

@@ -87,6 +87,13 @@ impl Vst3GuiHandle {
     pub fn is_open(&self) -> bool {
         unsafe { ffi::rack_vst3_gui_is_open(self.inner.ptr.as_ptr()) != 0 }
     }
+
+    /// Pumps pending OS GUI events on the current thread (needed only in hosts without a GUI event loop).
+    pub fn pump_events() {
+        unsafe {
+            ffi::rack_vst3_gui_pump_events();
+        }
+    }
 }
 
 impl Vst3Plugin {

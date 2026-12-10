@@ -256,7 +256,7 @@ tresult PLUGIN_API MemoryStream::queryInterface(const TUID _iid, void** obj) {
 }
 
 // Shared bridge between a live RackVST3Plugin (on the audio thread) and its
-// optional native editor window / UI handle (on the UI thread).
+// optional native editor window / UI handle (on the main Win32 UI thread).
 struct EditorBridge {
     std::mutex state_mutex;
     bool alive = true;
@@ -271,7 +271,7 @@ struct EditorBridge {
     std::atomic<bool> editor_open{false};
 #ifdef _WIN32
     HWND hwnd = nullptr;
-    std::thread ui_thread;
+    DWORD ui_thread_id = 0;
 #endif
 };
 
@@ -317,19 +317,21 @@ tresult PLUGIN_API RackComponentHandler::queryInterface(const TUID _iid, void** 
 static void close_editor_bridge(EditorBridge& bridge) {
 #ifdef _WIN32
     HWND hwnd_to_close = nullptr;
-    std::thread thread_to_join;
+    DWORD owner_tid = 0;
     {
         std::lock_guard<std::mutex> lock(bridge.state_mutex);
         hwnd_to_close = bridge.hwnd;
-        if (bridge.ui_thread.joinable()) {
-            thread_to_join = std::move(bridge.ui_thread);
+        owner_tid = bridge.ui_thread_id;
+    }
+    if (hwnd_to_close && IsWindow(hwnd_to_close)) {
+        if (GetCurrentThreadId() == owner_tid) {
+            // Same UI thread that created the HWND: send WM_CLOSE synchronously so
+            // view->removed() + DestroyWindow() finish immediately before returning.
+            SendMessageW(hwnd_to_close, WM_CLOSE, 0, 0);
+        } else {
+            // Different thread (e.g. off-thread plugin drop): post WM_CLOSE asynchronously.
+            PostMessageW(hwnd_to_close, WM_CLOSE, 0, 0);
         }
-    }
-    if (hwnd_to_close) {
-        PostMessageW(hwnd_to_close, WM_CLOSE, 0, 0);
-    }
-    if (thread_to_join.joinable()) {
-        thread_to_join.join();
     }
 #else
     (void)bridge;
@@ -1452,8 +1454,10 @@ tresult PLUGIN_API RackPlugFrame::queryInterface(const TUID _iid, void** obj) {
 }
 
 struct EditorWndContext {
-    IPlugView* view = nullptr;
-    RackPlugFrame* frame = nullptr;
+    std::shared_ptr<EditorBridge> bridge;
+    IPtr<IEditController> controller;
+    IPtr<IPlugView> view;
+    IPtr<RackPlugFrame> frame;
     bool removed = false;
 };
 
@@ -1478,9 +1482,28 @@ static LRESULT CALLBACK rack_vst3_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, L
             }
             DestroyWindow(hwnd);
             return 0;
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
+        case WM_NCDESTROY:
+            if (ctx) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if (ctx->bridge) {
+                    std::lock_guard<std::mutex> lk(ctx->bridge->state_mutex);
+                    if (ctx->bridge->hwnd == hwnd) {
+                        ctx->bridge->hwnd = nullptr;
+                        ctx->bridge->ui_thread_id = 0;
+                        ctx->bridge->editor_open.store(false, std::memory_order_release);
+                    }
+                }
+                if (ctx->view && !ctx->removed) {
+                    ctx->removed = true;
+                    ctx->view->setFrame(nullptr);
+                    ctx->view->removed();
+                }
+                ctx->view = nullptr;
+                ctx->frame = nullptr;
+                ctx->controller = nullptr;
+                delete ctx;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         default:
             return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -1522,178 +1545,115 @@ RackVST3Gui* rack_vst3_plugin_create_gui_handle(RackVST3Plugin* plugin, const ch
     return gui;
 }
 
+// Opens a modeless Win32 VST3 editor window directly on the caller's main UI thread
+// so the host's existing Win32 message loop (e.g. winit/eframe) pumps all plugin UI events.
 int rack_vst3_gui_open(RackVST3Gui* gui) {
     if (!gui || !gui->bridge) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 #ifdef _WIN32
     auto bridge = gui->bridge;
-    std::thread stale_thread;
+    IPtr<IEditController> controller;
+    std::string title;
     {
         std::lock_guard<std::mutex> lock(bridge->state_mutex);
         if (!bridge->alive || !bridge->controller) {
             return RACK_VST3_ERROR_NOT_INITIALIZED;
         }
-        if (bridge->hwnd != nullptr) {
+        if (bridge->hwnd != nullptr && IsWindow(bridge->hwnd)) {
             ShowWindow(bridge->hwnd, SW_RESTORE);
             SetForegroundWindow(bridge->hwnd);
             return RACK_VST3_OK;
         }
-        if (bridge->ui_thread.joinable()) {
-            stale_thread = std::move(bridge->ui_thread);
-        }
-    }
-    if (stale_thread.joinable()) {
-        stale_thread.join();
+        controller = bridge->controller;
+        title = bridge->title;
     }
 
     if (!ensure_editor_window_class()) {
         return RACK_VST3_ERROR_GENERIC;
     }
 
-    struct StartSync {
-        std::mutex m;
-        std::condition_variable cv;
-        bool ready = false;
-        int result = RACK_VST3_ERROR_GENERIC;
-    };
-    auto sync = std::make_shared<StartSync>();
+    // Ensure STA/OLE is initialized on this UI thread (no-op if winit already called OleInitialize).
+    (void)OleInitialize(nullptr);
 
-    auto signal_start = [sync](int code) {
-        {
-            std::lock_guard<std::mutex> lk(sync->m);
-            sync->result = code;
-            sync->ready = true;
-        }
-        sync->cv.notify_one();
-    };
-
-    {
-        std::lock_guard<std::mutex> lock(bridge->state_mutex);
-        if (!bridge->alive || !bridge->controller) {
-            return RACK_VST3_ERROR_NOT_INITIALIZED;
-        }
-        bridge->ui_thread = std::thread([bridge, signal_start]() {
-            HRESULT ole_hr = OleInitialize(nullptr);
-            bool ole_init = SUCCEEDED(ole_hr);
-
-            IPtr<IEditController> controller;
-            std::string title;
-            {
-                std::lock_guard<std::mutex> lk(bridge->state_mutex);
-                if (!bridge->alive || !bridge->controller) {
-                    signal_start(RACK_VST3_ERROR_NOT_INITIALIZED);
-                    if (ole_init) OleUninitialize();
-                    return;
-                }
-                controller = bridge->controller;
-                title = bridge->title;
-            }
-
-            IPtr<IPlugView> view(owned(controller->createView(ViewType::kEditor)));
-            if (!view || view->isPlatformTypeSupported(kPlatformTypeHWND) != kResultTrue) {
-                view = nullptr;
-                controller = nullptr;
-                signal_start(RACK_VST3_ERROR_NOT_SUPPORTED);
-                if (ole_init) OleUninitialize();
-                return;
-            }
-
-            ViewRect vr(0, 0, 800, 600);
-            if (view->getSize(&vr) != kResultOk || vr.getWidth() <= 0 || vr.getHeight() <= 0) {
-                vr = ViewRect(0, 0, 800, 600);
-            }
-            bool can_resize = (view->canResize() == kResultTrue);
-            DWORD style = can_resize
-                ? WS_OVERLAPPEDWINDOW
-                : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
-            RECT rc = {0, 0, vr.getWidth(), vr.getHeight()};
-            AdjustWindowRectEx(&rc, style, FALSE, 0);
-
-            std::wstring wtitle = utf8_to_wstring(title);
-            HWND hwnd = CreateWindowExW(
-                0,
-                L"RackVST3EditorWindowClass",
-                wtitle.c_str(),
-                style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                rc.right - rc.left,
-                rc.bottom - rc.top,
-                nullptr,
-                nullptr,
-                GetModuleHandleW(nullptr),
-                nullptr
-            );
-            if (!hwnd) {
-                view = nullptr;
-                controller = nullptr;
-                signal_start(RACK_VST3_ERROR_GENERIC);
-                if (ole_init) OleUninitialize();
-                return;
-            }
-
-            IPtr<RackPlugFrame> frame(new RackPlugFrame(hwnd), false);
-            EditorWndContext wnd_ctx;
-            wnd_ctx.view = view.get();
-            wnd_ctx.frame = frame.get();
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&wnd_ctx));
-
-            view->setFrame(frame);
-            if (view->attached(static_cast<void*>(hwnd), kPlatformTypeHWND) != kResultOk) {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                view->setFrame(nullptr);
-                DestroyWindow(hwnd);
-                view = nullptr;
-                frame = nullptr;
-                controller = nullptr;
-                signal_start(RACK_VST3_ERROR_GENERIC);
-                if (ole_init) OleUninitialize();
-                return;
-            }
-
-            {
-                std::lock_guard<std::mutex> lk(bridge->state_mutex);
-                bridge->hwnd = hwnd;
-                bridge->editor_open.store(true, std::memory_order_release);
-            }
-            signal_start(RACK_VST3_OK);
-
-            ShowWindow(hwnd, SW_SHOW);
-            UpdateWindow(hwnd);
-            SetForegroundWindow(hwnd);
-
-            MSG msg = {};
-            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            {
-                std::lock_guard<std::mutex> lk(bridge->state_mutex);
-                bridge->hwnd = nullptr;
-                bridge->editor_open.store(false, std::memory_order_release);
-            }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if (!wnd_ctx.removed) {
-                wnd_ctx.removed = true;
-                view->setFrame(nullptr);
-                view->removed();
-            }
-            view = nullptr;
-            frame = nullptr;
-            controller = nullptr;
-            if (ole_init) {
-                OleUninitialize();
-            }
-        });
+    IPtr<IPlugView> view(owned(controller->createView(ViewType::kEditor)));
+    if (!view || view->isPlatformTypeSupported(kPlatformTypeHWND) != kResultTrue) {
+        return RACK_VST3_ERROR_NOT_SUPPORTED;
     }
 
-    std::unique_lock<std::mutex> lk(sync->m);
-    sync->cv.wait(lk, [&]() { return sync->ready; });
-    return sync->result;
+    ViewRect vr(0, 0, 800, 600);
+    if (view->getSize(&vr) != kResultOk || vr.getWidth() <= 0 || vr.getHeight() <= 0) {
+        vr = ViewRect(0, 0, 800, 600);
+    }
+    bool can_resize = (view->canResize() == kResultTrue);
+    DWORD style = can_resize
+        ? WS_OVERLAPPEDWINDOW
+        : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
+    RECT rc = {0, 0, vr.getWidth(), vr.getHeight()};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+
+    std::wstring wtitle = utf8_to_wstring(title);
+    HWND hwnd = CreateWindowExW(
+        0,
+        L"RackVST3EditorWindowClass",
+        wtitle.c_str(),
+        style,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        nullptr,
+        nullptr,
+        GetModuleHandleW(nullptr),
+        nullptr
+    );
+    if (!hwnd) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
+
+    IPtr<RackPlugFrame> frame(new RackPlugFrame(hwnd), false);
+    auto* ctx = new (std::nothrow) EditorWndContext();
+    if (!ctx) {
+        DestroyWindow(hwnd);
+        return RACK_VST3_ERROR_GENERIC;
+    }
+    ctx->bridge = bridge;
+    ctx->controller = controller;
+    ctx->view = view;
+    ctx->frame = frame;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
+
+    view->setFrame(frame);
+    if (view->attached(static_cast<void*>(hwnd), kPlatformTypeHWND) != kResultOk) {
+        ctx->removed = true;
+        view->setFrame(nullptr);
+        DestroyWindow(hwnd);
+        return RACK_VST3_ERROR_GENERIC;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(bridge->state_mutex);
+        bridge->hwnd = hwnd;
+        bridge->ui_thread_id = GetCurrentThreadId();
+        bridge->editor_open.store(true, std::memory_order_release);
+    }
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetForegroundWindow(hwnd);
+    return RACK_VST3_OK;
 #else
     return RACK_VST3_ERROR_NOT_SUPPORTED;
+#endif
+}
+
+void rack_vst3_gui_pump_events(void) {
+#ifdef _WIN32
+    MSG msg = {};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
 #endif
 }
 

@@ -302,6 +302,9 @@ void rack_vst3_gui_close(RackVST3Gui* gui);
 // Returns 1 if the native editor window is currently open, 0 otherwise.
 int rack_vst3_gui_is_open(RackVST3Gui* gui);
 
+// Pump pending Win32 messages on the current UI thread (useful for console/TUI hosts).
+void rack_vst3_gui_pump_events(void);
+
 // Free a GUI handle (does not require the plugin to still be alive).
 void rack_vst3_gui_free(RackVST3Gui* gui);
 
