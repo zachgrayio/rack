@@ -72,6 +72,15 @@ impl Vst3Plugin {
         }
     }
 
+    /// Get the number of input channels configured after initialization.
+    pub fn input_channels(&self) -> usize {
+        self.input_channels
+    }
+
+    /// Get the number of output channels configured after initialization.
+    pub fn output_channels(&self) -> usize {
+        self.output_channels
+    }
 }
 
 impl Drop for Vst3Plugin {
