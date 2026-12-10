@@ -24,7 +24,7 @@ thiserror = "2.0"
 cpal = { version = "0.15", optional = true }
 
 [build-dependencies]
-cmake = "0.1"
+cc = "1"
 
 [dev-dependencies]
 

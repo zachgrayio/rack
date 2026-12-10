@@ -37,68 +37,121 @@ fn main() {
     // Detect docs.rs environment
     let is_docs_rs = env::var("DOCS_RS").is_ok();
 
-    // Configure CMake build
-    let mut config = cmake::Config::new("rack-sys");
-    config
-        .define("CMAKE_BUILD_TYPE", "Release")
-        .define("BUILD_TESTS", "OFF"); // Don't build C++ tests in Rust build
+    // Compile rack_sys directly with `cc` (no CMake / VS generator / Ninja required)
+    let mut build = cc::Build::new();
+    build.cpp(true).include("rack-sys/include").warnings(false);
 
-    // On docs.rs, allow build to succeed even without plugin formats
-    if is_docs_rs {
-        config.define("DOCS_RS_BUILD", "ON");
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if is_msvc {
+        build
+            .flag("/std:c++20")
+            .flag("/EHsc")
+            .flag("/Zc:char8_t-")
+            .define("NOMINMAX", None)
+            .define("NDEBUG", None);
+    } else {
+        build.flag("-std=c++20");
     }
 
-    // Pass VST3 SDK path to CMake if available
+    let mut has_sources = false;
+
+    // AudioUnit sources (Apple platforms only)
+    let is_apple = matches!(target_os.as_str(), "macos" | "ios" | "tvos" | "watchos");
+    if is_apple {
+        has_sources = true;
+        build
+            .file("rack-sys/src/rack_au.cpp")
+            .file("rack-sys/src/au_scanner.cpp")
+            .file("rack-sys/src/au_instance.cpp")
+            .flag("-fobjc-arc");
+        let is_ios_family = target_os == "ios" || target_os.contains("vision");
+        if !is_ios_family {
+            build.file("rack-sys/src/au_gui.mm");
+        }
+    }
+
+    // VST3 sources (desktop platforms when SDK is present)
     let have_vst3 = if let Some(sdk_path) = vst3_sdk_path {
-        // Convert to absolute path - CMake runs in build dir, needs absolute path
-        let sdk_path_abs = if sdk_path.is_absolute() {
+        let sdk_abs = if sdk_path.is_absolute() {
             sdk_path
         } else {
             env::current_dir().unwrap().join(&sdk_path)
         };
-        config.define("VST3_SDK_PATH", sdk_path_abs.to_str().unwrap());
-        eprintln!("Configuring CMake with VST3 SDK at: {}", sdk_path_abs.display());
+        eprintln!("Compiling rack-sys with VST3 SDK at: {}", sdk_abs.display());
+        has_sources = true;
+        build
+            .include(&sdk_abs)
+            .file("rack-sys/src/vst3_scanner.cpp")
+            .file("rack-sys/src/vst3_instance.cpp")
+            .file(sdk_abs.join("public.sdk/source/common/commoniids.cpp"))
+            .file(sdk_abs.join("pluginterfaces/base/funknown.cpp"))
+            .file(sdk_abs.join("pluginterfaces/base/coreiids.cpp"))
+            .file(sdk_abs.join("public.sdk/source/common/commonstringconvert.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/vstinitiids.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/utility/stringconvert.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/module.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/plugprovider.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/hostclasses.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/processdata.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/parameterchanges.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/eventlist.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/connectionproxy.cpp"))
+            .file(sdk_abs.join("public.sdk/source/vst/hosting/pluginterfacesupport.cpp"));
+
+        match target_os.as_str() {
+            "macos" => {
+                build.file(sdk_abs.join("public.sdk/source/vst/hosting/module_mac.mm"));
+            }
+            "windows" => {
+                build.file(sdk_abs.join("public.sdk/source/vst/hosting/module_win32.cpp"));
+            }
+            _ => {
+                build.file(sdk_abs.join("public.sdk/source/vst/hosting/module_linux.cpp"));
+            }
+        }
         true
     } else {
         eprintln!("VST3 SDK not available - VST3 support will be disabled");
         false
     };
 
-    // Tell Cargo about VST3 availability for conditional compilation
     if have_vst3 {
         println!("cargo:rustc-cfg=vst3_sdk");
     }
 
+    if !has_sources {
+        if is_docs_rs {
+            build.file("rack-sys/src/stub.cpp");
+        } else {
+            panic!("No plugin formats available for target_os={target_os}");
+        }
+    }
+
     if enable_asan {
-        config.define("ENABLE_ASAN", "ON");
+        build
+            .flag("-fsanitize=address")
+            .flag("-fno-optimize-sibling-calls")
+            .flag("-fsanitize-address-use-after-scope")
+            .flag("-fno-omit-frame-pointer");
         eprintln!("Building with AddressSanitizer enabled");
     }
 
-    let dst = config.build();
-
-    // Library name comes from CMake configuration (librack_sys.a)
-    let lib_name = "rack_sys";
-
-    // Tell cargo where to find the library
-    println!("cargo:rustc-link-search=native={}/lib", dst.display());
-    println!("cargo:rustc-link-lib=static={}", lib_name);
+    // Optimize C++ DSP glue even in debug profiles
+    build.opt_level(2);
+    build.compile("rack_sys");
 
     // Platform-specific linking
     match target_os.as_str() {
         "macos" | "ios" | "tvos" | "watchos" => {
             link_apple_frameworks(&target_os);
-            // Link C++ standard library (libc++ on Apple platforms)
-            println!("cargo:rustc-link-lib=c++");
         }
         "linux" => {
-            // Link C++ standard library (libstdc++ on Linux)
-            println!("cargo:rustc-link-lib=stdc++");
-            // Link dynamic loader (needed for VST3 module loading)
             println!("cargo:rustc-link-lib=dl");
         }
         "windows" => {
-            // Link Windows COM library (CoCreateGuid in VST3 SDK funknown.cpp)
+            // Link Windows COM + Shell libraries (CoCreateGuid, SHGetFolderPathA)
             println!("cargo:rustc-link-lib=ole32");
+            println!("cargo:rustc-link-lib=shell32");
         }
         _ => {
             eprintln!("Warning: Unsupported target OS: {}", target_os);
