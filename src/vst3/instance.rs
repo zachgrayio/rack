@@ -94,6 +94,54 @@ impl Vst3GuiHandle {
             ffi::rack_vst3_gui_pump_events();
         }
     }
+
+    /// Drains `(param_index, normalized_value)` edits performed inside the native plugin editor
+    /// since the last poll, enabling live two-way sync with host UI sliders.
+    pub fn drain_param_updates(&self) -> Vec<(usize, f32)> {
+        let mut indices = [0u32; 64];
+        let mut values = [0.0f32; 64];
+        let mut out = Vec::new();
+        loop {
+            let count = unsafe {
+                ffi::rack_vst3_gui_drain_param_updates(
+                    self.inner.ptr.as_ptr(),
+                    indices.as_mut_ptr(),
+                    values.as_mut_ptr(),
+                    indices.len(),
+                )
+            };
+            if count <= 0 {
+                break;
+            }
+            let n = (count as usize).min(indices.len());
+            for i in 0..n {
+                out.push((indices[i] as usize, values[i]));
+            }
+            if n < indices.len() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Snapshots the live plugin's full binary state (component + controller) for preset saving
+    /// or audio restart restoration.
+    pub fn get_state(&self) -> Result<Vec<u8>> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut size: usize = 0;
+        let res = unsafe {
+            ffi::rack_vst3_gui_get_state(self.inner.ptr.as_ptr(), &mut ptr, &mut size)
+        };
+        if res != ffi::RACK_VST3_OK || ptr.is_null() || size == 0 {
+            if !ptr.is_null() {
+                unsafe { ffi::rack_vst3_gui_free_state_buf(ptr) };
+            }
+            return Err(map_error(res));
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr, size).to_vec() };
+        unsafe { ffi::rack_vst3_gui_free_state_buf(ptr) };
+        Ok(data)
+    }
 }
 
 impl Vst3Plugin {

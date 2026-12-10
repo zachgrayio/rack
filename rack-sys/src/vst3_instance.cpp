@@ -16,6 +16,7 @@
 
 #include <vector>
 #include <string>
+#include <unordered_map>
 #include <cstring>
 #include <mutex>
 #include <memory>
@@ -260,6 +261,7 @@ tresult PLUGIN_API MemoryStream::queryInterface(const TUID _iid, void** obj) {
 struct EditorBridge {
     std::mutex state_mutex;
     bool alive = true;
+    IPtr<IComponent> component;
     IPtr<IEditController> controller;
     std::string title;
 
@@ -267,6 +269,12 @@ struct EditorBridge {
     // at the start of rack_vst3_plugin_process().
     std::mutex param_mutex;
     std::vector<std::pair<ParamID, ParamValue>> gui_param_edits;
+
+    // Map from VST3 ParamID -> 0-based parameter index, plus pending UI slider updates
+    // drained by host UIs (egui/ratatui) for two-way live sync.
+    std::mutex ui_sync_mutex;
+    std::unordered_map<ParamID, uint32_t> param_id_to_index;
+    std::vector<std::pair<uint32_t, float>> ui_param_updates;
 
     std::atomic<bool> editor_open{false};
 #ifdef _WIN32
@@ -276,7 +284,7 @@ struct EditorBridge {
 };
 
 // IComponentHandler forwards parameter edits from the plugin's native GUI
-// into EditorBridge::gui_param_edits so the audio processor receives them live.
+// into EditorBridge::gui_param_edits (audio thread) AND ui_param_updates (host UI).
 class RackComponentHandler : public IComponentHandler {
 public:
     explicit RackComponentHandler(std::shared_ptr<EditorBridge> bridge)
@@ -290,8 +298,31 @@ public:
 
     tresult PLUGIN_API performEdit(ParamID id, ParamValue valueNormalized) override {
         if (bridge_) {
-            std::lock_guard<std::mutex> lock(bridge_->param_mutex);
-            bridge_->gui_param_edits.emplace_back(id, valueNormalized);
+            {
+                std::lock_guard<std::mutex> lock(bridge_->param_mutex);
+                bridge_->gui_param_edits.emplace_back(id, valueNormalized);
+            }
+            {
+                std::lock_guard<std::mutex> lock(bridge_->ui_sync_mutex);
+                auto it = bridge_->param_id_to_index.find(id);
+                if (it != bridge_->param_id_to_index.end()) {
+                    float clamped = static_cast<float>(valueNormalized);
+                    if (clamped < 0.0f) clamped = 0.0f;
+                    if (clamped > 1.0f) clamped = 1.0f;
+                    // Update existing pending entry for the same param if present, else append.
+                    bool updated = false;
+                    for (auto& entry : bridge_->ui_param_updates) {
+                        if (entry.first == it->second) {
+                            entry.second = clamped;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated && bridge_->ui_param_updates.size() < 512) {
+                        bridge_->ui_param_updates.emplace_back(it->second, clamped);
+                    }
+                }
+            }
         }
         return kResultOk;
     }
@@ -496,6 +527,7 @@ RackVST3Plugin* rack_vst3_plugin_new(const char* path, const char* uid) {
 
     // Set up shared editor bridge + component handler so native GUI edits reach audio thread
     plugin->editor_bridge = std::make_shared<EditorBridge>();
+    plugin->editor_bridge->component = plugin->component;
     plugin->editor_bridge->controller = plugin->controller;
     if (plugin->controller) {
         plugin->component_handler = IPtr<RackComponentHandler>(
@@ -523,6 +555,7 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
         close_editor_bridge(*plugin->editor_bridge);
         std::lock_guard<std::mutex> lock(plugin->editor_bridge->state_mutex);
         plugin->editor_bridge->alive = false;
+        plugin->editor_bridge->component = nullptr;
         plugin->editor_bridge->controller = nullptr;
     }
 
@@ -654,6 +687,14 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
                 info.default_value = vst3_param_info.defaultNormalizedValue;
 
                 plugin->parameters.push_back(info);
+            }
+        }
+        if (plugin->editor_bridge) {
+            std::lock_guard<std::mutex> lock(plugin->editor_bridge->ui_sync_mutex);
+            plugin->editor_bridge->param_id_to_index.clear();
+            for (size_t idx = 0; idx < plugin->parameters.size(); ++idx) {
+                plugin->editor_bridge->param_id_to_index[plugin->parameters[idx].id] =
+                    static_cast<uint32_t>(idx);
             }
         }
     }
@@ -1669,6 +1710,87 @@ int rack_vst3_gui_is_open(RackVST3Gui* gui) {
         return 0;
     }
     return gui->bridge->editor_open.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+int rack_vst3_gui_drain_param_updates(
+    RackVST3Gui* gui,
+    uint32_t* out_indices,
+    float* out_values,
+    size_t max_count)
+{
+    if (!gui || !gui->bridge || !out_indices || !out_values || max_count == 0) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+    std::lock_guard<std::mutex> lock(gui->bridge->ui_sync_mutex);
+    auto& updates = gui->bridge->ui_param_updates;
+    size_t n = std::min(updates.size(), max_count);
+    for (size_t i = 0; i < n; ++i) {
+        out_indices[i] = updates[i].first;
+        out_values[i] = updates[i].second;
+    }
+    updates.erase(updates.begin(), updates.begin() + static_cast<std::ptrdiff_t>(n));
+    return static_cast<int>(n);
+}
+
+int rack_vst3_gui_get_state(RackVST3Gui* gui, uint8_t** out_data, size_t* out_size) {
+    if (!gui || !gui->bridge || !out_data || !out_size) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+    *out_data = nullptr;
+    *out_size = 0;
+
+    IPtr<IComponent> component;
+    IPtr<IEditController> controller;
+    {
+        std::lock_guard<std::mutex> lock(gui->bridge->state_mutex);
+        if (!gui->bridge->alive || !gui->bridge->component) {
+            return RACK_VST3_ERROR_NOT_INITIALIZED;
+        }
+        component = gui->bridge->component;
+        controller = gui->bridge->controller;
+    }
+
+    IPtr<MemoryStream> stream(new MemoryStream(), false);
+    uint32_t size_marker_placeholder = 0;
+    stream->write(&size_marker_placeholder, sizeof(size_marker_placeholder), nullptr);
+
+    int64 component_start_pos = 0;
+    stream->tell(&component_start_pos);
+
+    if (component->getState(stream) != kResultOk) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
+
+    int64 component_end_pos = 0;
+    stream->tell(&component_end_pos);
+    uint32_t component_state_size = static_cast<uint32_t>(component_end_pos - component_start_pos);
+
+    stream->seek(0, IBStream::kIBSeekSet, nullptr);
+    stream->write(&component_state_size, sizeof(component_state_size), nullptr);
+    stream->seek(component_end_pos, IBStream::kIBSeekSet, nullptr);
+
+    if (controller && reinterpret_cast<void*>(controller.get()) != reinterpret_cast<void*>(component.get())) {
+        if (controller->getState(stream) != kResultOk) {
+            return RACK_VST3_ERROR_GENERIC;
+        }
+    }
+
+    size_t total = stream->getSize();
+    if (total == 0) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
+    auto* buf = new (std::nothrow) uint8_t[total];
+    if (!buf) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
+    memcpy(buf, stream->getData().data(), total);
+    *out_data = buf;
+    *out_size = total;
+    return RACK_VST3_OK;
+}
+
+void rack_vst3_gui_free_state_buf(uint8_t* data) {
+    delete[] data;
 }
 
 void rack_vst3_gui_free(RackVST3Gui* gui) {

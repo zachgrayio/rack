@@ -514,6 +514,21 @@ extern "C" {
 
     pub fn rack_vst3_gui_pump_events();
 
+    pub fn rack_vst3_gui_drain_param_updates(
+        gui: *mut RackVST3Gui,
+        out_indices: *mut u32,
+        out_values: *mut f32,
+        max_count: usize,
+    ) -> c_int;
+
+    pub fn rack_vst3_gui_get_state(
+        gui: *mut RackVST3Gui,
+        out_data: *mut *mut u8,
+        out_size: *mut usize,
+    ) -> c_int;
+
+    pub fn rack_vst3_gui_free_state_buf(data: *mut u8);
+
     pub fn rack_vst3_gui_free(gui: *mut RackVST3Gui);
 }
 

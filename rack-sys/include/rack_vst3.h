@@ -305,6 +305,22 @@ int rack_vst3_gui_is_open(RackVST3Gui* gui);
 // Pump pending Win32 messages on the current UI thread (useful for console/TUI hosts).
 void rack_vst3_gui_pump_events(void);
 
+// Drain normalized parameter edits made inside the native editor window since the last call.
+// Returns the number of entries written (up to max_count), or negative error code.
+int rack_vst3_gui_drain_param_updates(
+    RackVST3Gui* gui,
+    uint32_t* out_indices,
+    float* out_values,
+    size_t max_count
+);
+
+// Snapshot the live plugin's full binary state (component + controller) into a newly allocated
+// buffer returned in *out_data / *out_size. Caller must free *out_data via rack_vst3_gui_free_state_buf.
+int rack_vst3_gui_get_state(RackVST3Gui* gui, uint8_t** out_data, size_t* out_size);
+
+// Free a buffer returned by rack_vst3_gui_get_state.
+void rack_vst3_gui_free_state_buf(uint8_t* data);
+
 // Free a GUI handle (does not require the plugin to still be alive).
 void rack_vst3_gui_free(RackVST3Gui* gui);
 
